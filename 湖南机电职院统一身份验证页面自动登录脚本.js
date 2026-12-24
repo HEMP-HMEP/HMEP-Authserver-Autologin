@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         湖南机电职院统一身份验证页面自动登录脚本
-// @version      1.2
-// @description  在 WebVPN 环境下为湖南机电职院统一认证页面实现跨域记住密码及自动登录功能。
+// @version      1.2.1
+// @description  在 WebVPN 环境下为湖南机电职院统一认证页面实现跨域记住密码及自动登录功能。2026-12-24 修复中文密码 btoa 抛错、自动登录早退导致监听不绑定、重复初始化
 // @author       raccoon
 // @homepage     https://github.com/HEMP-HMEP/HMEP-Authserver-Autologin
 // @match        *://webvpn.hnjdzy.edu.cn/*/77726476706e69737468656265737421f1e2559434357a467b1ac7a4965f272f0343099d75/authserver/login*
@@ -29,13 +29,27 @@
 
     // --- 工具函数 ---
     function simpleEncrypt(str) {
-        return btoa(ENCRYPT_SALT + str + ENCRYPT_SALT);
+        // btoa 只接受 Latin-1，密码含中文/全角字符会抛 InvalidCharacterError。
+        // 先转 UTF-8 字节再 base64；旧版存的是 btoa(Latin-1 明文)，解密端两种都认。
+        const raw = ENCRYPT_SALT + str + ENCRYPT_SALT;
+        const bytes = new TextEncoder().encode(raw);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
     }
     function simpleDecrypt(enc) {
         try {
             let dec = atob(enc);
             if (dec.startsWith(ENCRYPT_SALT) && dec.endsWith(ENCRYPT_SALT)) {
-                return dec.slice(ENCRYPT_SALT.length, -ENCRYPT_SALT.length);
+                const mid = dec.slice(ENCRYPT_SALT.length, -ENCRYPT_SALT.length);
+                try {
+                    const bytes = new Uint8Array(mid.length);
+                    for (let i = 0; i < mid.length; i++) bytes[i] = mid.charCodeAt(i);
+                    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+                } catch (e) {
+                    // UTF-8 解不出来说明是旧版 Latin-1 格式，原样返回
+                    return mid;
+                }
             }
         } catch (e) { }
         return '';
@@ -82,20 +96,32 @@
     }
 
     // --- 登录页逻辑 ---
-    function initLoginPage() {
-        // 1. 填充已保存的凭证
-        const savedUser = GM_getValue(STORAGE_KEY_USER, '');
-        const savedPassEnc = GM_getValue(STORAGE_KEY_PASS, '');
-        const autoLogin = GM_getValue(STORAGE_KEY_AUTO, false);
+    // 每个密码表单节点只初始化一次：切换登录方式（账号/扫码/手机）时页面会整块重建
+    // #login_content，#un 变成新节点，那时需要重新填凭证、插复选框、绑监听；
+    // 同一表单上的 DOM 变动（错误提示等）则不能重复初始化，否则会叠加监听并多点一次登录。
+    let currentFormUn = null;
+    let currentFormRemember = null;
+    let submitSaverBound = false;
 
+    function initLoginPage() {
         const unInput = document.querySelector('#un');
         const pdInput = document.querySelector('#pd');
         const rememberChk = document.querySelector('#rememberName');
+        if (!unInput || !pdInput || !rememberChk) return;
+        if (currentFormUn === unInput && currentFormRemember === rememberChk) return;
+        currentFormUn = unInput;
+        currentFormRemember = rememberChk;
+
+        // 1. 填充已保存的凭证
+        const savedUser = GM_getValue(STORAGE_KEY_USER, '');
+        const savedPassEnc = GM_getValue(STORAGE_KEY_PASS, '');
+        const savedPass = savedPassEnc ? simpleDecrypt(savedPassEnc) : '';
+        const autoLogin = GM_getValue(STORAGE_KEY_AUTO, false);
 
         if (unInput && pdInput && rememberChk) {
-            if (savedUser && savedPassEnc) {
+            if (savedUser && savedPass) {
                 unInput.value = savedUser;
-                pdInput.value = simpleDecrypt(savedPassEnc);
+                pdInput.value = savedPass;
                 rememberChk.checked = true;
                 // 触发事件
                 unInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -110,36 +136,37 @@
             const errorSpan = document.querySelector('#errormsg');
             const hasError = errorSpan && errorSpan.style.display !== 'none' && errorSpan.innerText.trim() !== '';
 
-            if (autoLogin && savedUser && savedPassEnc && !hasError) {
-                // 检查验证码是否可见
-                if (isCaptchaVisible()) {
-                    console.log('检测到验证码，暂停自动登录');
-                    return;
-                }
-
-                // 获取最近5秒内的尝试次数
+            if (autoLogin && savedUser && savedPass && !hasError) {
+                // 注意：下面不能用 return 提前退出——否则 5、6 步的监听不会绑定。
                 const attempts = getRecentAttempts();
                 const attemptCount = attempts.length;
+                let shouldAutoLogin = true;
 
-                if (attemptCount >= 3) {
+                if (isCaptchaVisible()) {
+                    console.log('检测到验证码，暂停自动登录');
+                    shouldAutoLogin = false;
+                }
+                if (shouldAutoLogin && attemptCount >= 3) {
                     console.log('5秒内登录尝试超过3次，暂停自动登录');
-                    return; // 超过限制，不执行自动登录
+                    shouldAutoLogin = false;
                 }
 
-                // 根据尝试次数决定延迟
-                let delay = 300; // 默认0.3秒
-                if (attemptCount === 1) delay = 800;
-                else if (attemptCount === 2) delay = 1000;
+                if (shouldAutoLogin) {
+                    // 根据尝试次数决定延迟
+                    let delay = 300; // 默认0.3秒
+                    if (attemptCount === 1) delay = 800;
+                    else if (attemptCount === 2) delay = 1000;
 
-                // 记录本次尝试
-                recordAttempt();
+                    // 记录本次尝试
+                    recordAttempt();
 
-                setTimeout(() => {
-                    const loginBtn = document.querySelector('#index_login_btn .login-btn');
-                    if (loginBtn) {
-                        loginBtn.click();
-                    }
-                }, delay);
+                    setTimeout(() => {
+                        const loginBtn = document.querySelector('#index_login_btn .login-btn');
+                        if (loginBtn) {
+                            loginBtn.click();
+                        }
+                    }, delay);
+                }
             }
 
             // 4. 如果存在错误提示，则取消自动登录标志（这个判断似乎没用，不过有频率限制兜底，问题不大）
@@ -160,8 +187,13 @@
                 }
             });
         }
+    }
 
-        // 6. 监听登录按钮点击，保存自动登录状态及凭证，并清除尝试记录（手动点击时）
+    // 6. 监听登录按钮点击，保存自动登录状态及凭证，并清除尝试记录（手动点击时）。
+    // document 级监听只挂一次；表单重建时重新挂会叠加，导致一次点击把状态写多遍。
+    function bindSubmitSaver() {
+        if (submitSaverBound) return;
+        submitSaverBound = true;
         document.addEventListener('click', function (e) {
             const loginBtn = e.target.closest('#index_login_btn .login-btn, #finishloginbymobile');
             if (!loginBtn) return;
@@ -241,7 +273,12 @@
     }
 
     // --- 登录后目标页面逻辑：添加“关闭自动登录”按钮 ---
+    let targetPageInitialized = false;
     function initTargetPage() {
+        // DOMContentLoaded 与 load 可能都触发；只初始化一次，避免两个 waitForElement 定时器
+        if (targetPageInitialized) return;
+        targetPageInitialized = true;
+
         // 根据当前 URL 判断是哪种页面
         const isResourceSite = location.href.includes('webvpn.hnjdzy.edu.cn/') && !location.href.includes('tp_nup') && !location.href.includes('/m/portal'); // 我很好奇为什么机电的WebVPN居然不强制走HTTPS协议（之前采用startsWith判断结果发现能走HTTP,我没招了）
         const isResourceSiteMobile = location.href.includes('webvpn.hnjdzy.edu.cn/') && !location.href.includes('tp_nup') && location.href.includes('/m/portal');
@@ -339,16 +376,15 @@
 
     // 登录页面匹配
     if (currentUrl.includes('/authserver/login')) {
-        // 等待账号密码面板出现
-        const observer = new MutationObserver((mutations, obs) => {
-            if (document.querySelector('#un')) {
-                initLoginPage();
-                obs.disconnect();
-            }
+        // 点击保存监听只挂一次；表单实例的初始化由下面的观察器持续兜住
+        bindSubmitSaver();
+        initLoginPage();
+        // 账号/扫码/手机登录切换会整块重建 #login_content，必须继续观察新表单；
+        // initLoginPage 内部按 #un 节点判重，同一表单上的普通 DOM 变动不会重复初始化。
+        const observer = new MutationObserver(() => {
+            initLoginPage();
         });
         observer.observe(document.body, { childList: true, subtree: true });
-        // 直接尝试一次
-        if (document.querySelector('#un')) initLoginPage();
     }
     // 资源站点或门户页面
     else if (currentUrl.includes('webvpn.hnjdzy.edu.cn/') ||
